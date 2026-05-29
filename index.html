@@ -1,0 +1,997 @@
+<!--
+=============================================================
+  DRIVER DROWSINESS DETECTION SYSTEM
+  Single-file web app — no install, no build tools needed
+=============================================================
+
+HOW TO RUN
+----------
+Option 1 — Python local server (recommended):
+  1. Open a terminal in the folder containing this file
+  2. Run: python -m http.server 8080
+  3. Open Chrome and visit: http://localhost:8080
+
+Option 2 — Node.js local server:
+  1. Run: npx serve .
+  2. Open the URL shown in the terminal
+
+Option 3 — VS Code Live Server extension:
+  Right-click index.html → "Open with Live Server"
+
+WHY A LOCAL SERVER?
+  MediaPipe loads model files via fetch(). Browsers block
+  fetch() on file:// URLs (CORS). A local server fixes this.
+
+BROWSER SUPPORT
+  Chrome 90+  ✓ (best performance — recommended)
+  Firefox 90+ ✓
+  Edge 90+    ✓
+  Safari      ✗ (MediaPipe WASM not fully supported)
+
+CAMERA PERMISSION
+  On first load, the browser will ask for camera access.
+  Click "Allow". If you accidentally denied it, go to:
+  Chrome: chrome://settings/content/camera → unblock localhost
+  Firefox: about:preferences#privacy → Camera → remove exception
+
+THRESHOLDS (adjustable at top of <script>)
+  EAR_THRESHOLD = 0.25   — eye aspect ratio for drowsiness
+  EAR_CONSEC_SECONDS = 2 — seconds of closed eyes = drowsy
+  MAR_THRESHOLD = 0.60   — mouth ratio for yawn
+  NOD_THRESHOLD = 0.04   — nose drop fraction for head nod
+=============================================================
+-->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Driver Drowsiness Detection</title>
+<link href="https://fonts.googleapis.com/css2?family=Rajdhani:wght@400;500;600;700&family=Share+Tech+Mono&display=swap" rel="stylesheet">
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+  :root {
+    --bg: #080b12;
+    --bg2: #0e1320;
+    --bg3: #131929;
+    --panel: #111827;
+    --border: #1e2d45;
+    --border2: #253550;
+    --text: #d4dff0;
+    --muted: #4a6080;
+    --dim: #2a3f5f;
+
+    --green: #00e5a0;
+    --green-bg: #001f15;
+    --green-border: #006644;
+    --red: #ff3b5c;
+    --red-bg: #1f0008;
+    --red-border: #7a001a;
+    --amber: #ffb020;
+    --amber-bg: #1f1200;
+    --amber-border: #7a4500;
+    --blue: #3d9eff;
+    --blue-dim: #0a1f3a;
+    --purple: #a78bfa;
+    --teal: #2dd4bf;
+
+    --font-display: 'Rajdhani', sans-serif;
+    --font-mono: 'Share Tech Mono', monospace;
+  }
+
+  html, body {
+    height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font-display);
+    overflow: hidden;
+  }
+
+  /* ── HEADER ── */
+  header {
+    height: 48px;
+    background: var(--bg2);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    padding: 0 20px;
+    gap: 12px;
+    position: relative;
+    z-index: 10;
+  }
+  .logo-mark {
+    width: 28px; height: 28px;
+    border: 2px solid var(--teal);
+    border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 13px; color: var(--teal); font-weight: 700;
+  }
+  header h1 {
+    font-size: 15px; font-weight: 600; letter-spacing: 0.12em;
+    text-transform: uppercase; color: var(--text);
+  }
+  .header-tag {
+    font-size: 10px; font-family: var(--font-mono);
+    background: var(--blue-dim); color: var(--blue);
+    border: 1px solid var(--border2);
+    padding: 2px 8px; border-radius: 3px; letter-spacing: 0.06em;
+  }
+  #session-timer {
+    margin-left: auto;
+    font-family: var(--font-mono);
+    font-size: 13px; color: var(--muted);
+    letter-spacing: 0.08em;
+  }
+
+  /* ── MAIN LAYOUT ── */
+  .layout {
+    display: grid;
+    grid-template-columns: 1fr 400px;
+    height: calc(100vh - 48px);
+    gap: 0;
+  }
+
+  /* ── LEFT: CAMERA ── */
+  .cam-side {
+    background: #000;
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    border-right: 1px solid var(--border);
+  }
+  .cam-container {
+    position: relative;
+    flex: 1;
+    overflow: hidden;
+  }
+  #webcam {
+    width: 100%; height: 100%;
+    object-fit: cover;
+    display: block;
+    transform: scaleX(-1);
+  }
+  #overlay-canvas {
+    position: absolute;
+    top: 0; left: 0;
+    width: 100%; height: 100%;
+    pointer-events: none;
+    transform: scaleX(-1);
+  }
+  .cam-hud {
+    position: absolute;
+    top: 12px; left: 12px;
+    display: flex; gap: 8px; align-items: center;
+  }
+  .live-badge {
+    display: flex; align-items: center; gap: 5px;
+    background: rgba(0,0,0,0.65);
+    border: 1px solid var(--red-border);
+    border-radius: 4px;
+    padding: 3px 10px;
+    font-size: 11px; font-family: var(--font-mono);
+    color: var(--red); letter-spacing: 0.1em;
+  }
+  .live-dot {
+    width: 6px; height: 6px; border-radius: 50%;
+    background: var(--red);
+    animation: pulse 1.2s ease-in-out infinite;
+  }
+  @keyframes pulse {
+    0%,100% { opacity: 1; } 50% { opacity: 0.3; }
+  }
+  .fps-badge {
+    background: rgba(0,0,0,0.65);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 3px 10px;
+    font-size: 11px; font-family: var(--font-mono);
+    color: var(--muted);
+  }
+  .cam-hud-br {
+    position: absolute; bottom: 12px; right: 12px;
+    background: rgba(0,0,0,0.65);
+    border: 1px solid var(--border);
+    border-radius: 4px; padding: 4px 10px;
+    font-size: 11px; font-family: var(--font-mono);
+    color: var(--muted); letter-spacing: 0.06em;
+  }
+  #start-overlay {
+    position: absolute; inset: 0;
+    background: rgba(0,0,0,0.88);
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: center;
+    gap: 16px; z-index: 5;
+  }
+  #start-overlay p { color: var(--muted); font-size: 13px; text-align: center; letter-spacing: 0.04em; max-width: 240px; line-height: 1.6; }
+  #start-btn {
+    background: var(--teal); color: #000;
+    border: none; border-radius: 6px;
+    padding: 12px 32px; font-size: 15px;
+    font-family: var(--font-display); font-weight: 700;
+    letter-spacing: 0.1em; cursor: pointer;
+    text-transform: uppercase;
+    transition: opacity 0.15s;
+  }
+  #start-btn:hover { opacity: 0.85; }
+  #loading-msg {
+    display: none;
+    color: var(--teal); font-family: var(--font-mono);
+    font-size: 12px; letter-spacing: 0.08em;
+    animation: blink 1s step-end infinite;
+  }
+  @keyframes blink { 0%,100%{opacity:1} 50%{opacity:0} }
+
+  /* ── RIGHT: DASHBOARD ── */
+  .dash-side {
+    background: var(--panel);
+    display: flex; flex-direction: column;
+    overflow-y: auto;
+    overflow-x: hidden;
+  }
+  .dash-side::-webkit-scrollbar { width: 4px; }
+  .dash-side::-webkit-scrollbar-track { background: var(--bg2); }
+  .dash-side::-webkit-scrollbar-thumb { background: var(--dim); border-radius: 2px; }
+
+  /* STATUS BADGE */
+  .status-block {
+    padding: 16px;
+    border-bottom: 1px solid var(--border);
+  }
+  .status-label {
+    font-size: 10px; font-family: var(--font-mono);
+    color: var(--muted); letter-spacing: 0.12em;
+    text-transform: uppercase; margin-bottom: 8px;
+  }
+  #status-card {
+    border-radius: 8px; padding: 14px 16px;
+    border: 1px solid var(--green-border);
+    background: var(--green-bg);
+    display: flex; align-items: center; gap: 14px;
+    transition: all 0.3s ease;
+  }
+  .status-icon {
+    width: 42px; height: 42px; border-radius: 8px;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 22px; flex-shrink: 0;
+  }
+  #status-title {
+    font-size: 22px; font-weight: 700;
+    letter-spacing: 0.12em; line-height: 1;
+    color: var(--green);
+    transition: color 0.3s;
+  }
+  #status-sub {
+    font-size: 12px; color: var(--muted);
+    font-family: var(--font-mono);
+    margin-top: 3px; letter-spacing: 0.05em;
+  }
+
+  /* ALERT BANNER */
+  #alert-banner {
+    display: none;
+    margin: 0 16px 0;
+    background: var(--red-bg);
+    border: 1px solid var(--red-border);
+    border-radius: 6px;
+    padding: 10px 12px;
+    align-items: center; gap: 8px;
+    animation: slideIn 0.3s ease;
+  }
+  @keyframes slideIn { from { opacity:0; transform: translateY(-6px); } to { opacity:1; transform: translateY(0); } }
+  .alert-icon { font-size: 16px; color: var(--red); flex-shrink: 0; }
+  #alert-text { font-size: 12px; color: var(--red); font-family: var(--font-mono); flex: 1; }
+  #dismiss-btn {
+    background: none; border: none; cursor: pointer;
+    color: var(--muted); font-size: 16px; padding: 0 2px;
+  }
+  #dismiss-btn:hover { color: var(--text); }
+
+  /* METRICS GRID */
+  .metrics-block {
+    padding: 14px 16px;
+    border-bottom: 1px solid var(--border);
+  }
+  .section-label {
+    font-size: 10px; font-family: var(--font-mono);
+    color: var(--muted); letter-spacing: 0.12em;
+    text-transform: uppercase; margin-bottom: 10px;
+  }
+  .metrics-grid {
+    display: grid; grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+  .metric-card {
+    background: var(--bg2);
+    border: 1px solid var(--border);
+    border-radius: 6px; padding: 10px 12px;
+  }
+  .metric-card .m-label {
+    font-size: 10px; font-family: var(--font-mono);
+    color: var(--muted); letter-spacing: 0.08em; margin-bottom: 4px;
+  }
+  .metric-card .m-val {
+    font-size: 22px; font-weight: 700;
+    font-family: var(--font-mono); color: var(--text);
+    line-height: 1;
+  }
+  .metric-card .m-val.warn { color: var(--amber); }
+  .metric-card .m-val.danger { color: var(--red); }
+  .metric-card .m-val.ok { color: var(--green); }
+
+  /* PROGRESS BARS */
+  .progress-block {
+    padding: 14px 16px;
+    border-bottom: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 12px;
+  }
+  .prog-item {}
+  .prog-header {
+    display: flex; justify-content: space-between;
+    margin-bottom: 5px;
+  }
+  .prog-name {
+    font-size: 11px; font-family: var(--font-mono);
+    color: var(--muted); letter-spacing: 0.06em;
+  }
+  .prog-pct {
+    font-size: 11px; font-family: var(--font-mono);
+    color: var(--text);
+  }
+  .prog-track {
+    height: 5px; background: var(--bg);
+    border-radius: 3px; overflow: hidden;
+  }
+  .prog-fill {
+    height: 100%; border-radius: 3px;
+    transition: width 0.4s ease, background 0.3s;
+  }
+
+  /* ALERTNESS SCORE */
+  .score-block {
+    padding: 14px 16px;
+    border-bottom: 1px solid var(--border);
+  }
+  .score-ring-wrap {
+    display: flex; align-items: center; gap: 16px;
+  }
+  .score-ring {
+    width: 80px; height: 80px; flex-shrink: 0;
+    position: relative;
+  }
+  .score-ring svg { width: 80px; height: 80px; transform: rotate(-90deg); }
+  .ring-bg { fill: none; stroke: var(--bg); stroke-width: 7; }
+  .ring-fill { fill: none; stroke-width: 7; stroke-linecap: round; transition: stroke-dashoffset 0.5s ease, stroke 0.3s; }
+  .score-num {
+    position: absolute; inset: 0;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 20px; font-weight: 700; font-family: var(--font-mono);
+    color: var(--text);
+  }
+  .score-info { flex: 1; }
+  .score-big-label {
+    font-size: 13px; font-weight: 600; letter-spacing: 0.08em;
+    color: var(--text); margin-bottom: 4px;
+  }
+  .score-desc {
+    font-size: 11px; font-family: var(--font-mono);
+    color: var(--muted); line-height: 1.5;
+  }
+
+  /* EVENT LOG */
+  .log-block {
+    padding: 14px 16px;
+    flex: 1;
+    display: flex; flex-direction: column;
+  }
+  #event-log {
+    flex: 1;
+    display: flex; flex-direction: column; gap: 4px;
+    max-height: 140px; overflow-y: auto;
+  }
+  #event-log::-webkit-scrollbar { width: 3px; }
+  #event-log::-webkit-scrollbar-thumb { background: var(--dim); }
+  .log-entry {
+    display: flex; gap: 8px; align-items: baseline;
+    font-size: 11px; font-family: var(--font-mono);
+    padding: 3px 0; border-bottom: 1px solid var(--border);
+  }
+  .log-time { color: var(--muted); flex-shrink: 0; }
+  .log-msg { color: var(--text); flex: 1; }
+  .log-msg.red { color: var(--red); }
+  .log-msg.amber { color: var(--amber); }
+  .log-msg.green { color: var(--green); }
+
+  /* RESPONSIVE */
+  @media (max-width: 800px) {
+    .layout { grid-template-columns: 1fr; grid-template-rows: 50vh 1fr; }
+    .cam-side { border-right: none; border-bottom: 1px solid var(--border); }
+    .dash-side { overflow-y: auto; }
+    html, body { overflow: auto; }
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="logo-mark">D</div>
+  <h1>Drowsiness Monitor</h1>
+  <span class="header-tag">v1.0 · BROWSER</span>
+  <span id="session-timer">00:00:00</span>
+</header>
+
+<div class="layout">
+
+  <!-- LEFT: CAMERA FEED -->
+  <div class="cam-side">
+    <div class="cam-container">
+      <video id="webcam" autoplay playsinline muted></video>
+      <canvas id="overlay-canvas"></canvas>
+
+      <div class="cam-hud">
+        <div class="live-badge"><div class="live-dot"></div>REC</div>
+        <div class="fps-badge" id="fps-display">-- FPS</div>
+      </div>
+      <div class="cam-hud-br" id="face-status">NO FACE</div>
+
+      <div id="start-overlay">
+        <div class="logo-mark" style="width:52px;height:52px;font-size:22px;border-width:2.5px;">D</div>
+        <p>Driver Drowsiness Detection<br>requires camera access to begin monitoring.</p>
+        <button id="start-btn">START MONITORING</button>
+        <span id="loading-msg">LOADING MEDIAPIPE MODEL...</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- RIGHT: STATUS DASHBOARD -->
+  <div class="dash-side">
+
+    <div class="status-block">
+      <div class="status-label">driver status</div>
+      <div id="status-card">
+        <div class="status-icon" id="status-icon" style="background:rgba(0,229,160,0.12); font-size:22px;">👁</div>
+        <div>
+          <div id="status-title">ALERT</div>
+          <div id="status-sub">Monitoring active — all clear</div>
+        </div>
+      </div>
+    </div>
+
+    <div id="alert-banner">
+      <span class="alert-icon">⚠</span>
+      <span id="alert-text">DROWSINESS DETECTED — Please pull over</span>
+      <button id="dismiss-btn" title="Dismiss">✕</button>
+    </div>
+
+    <div class="metrics-block">
+      <div class="section-label">live measurements</div>
+      <div class="metrics-grid">
+        <div class="metric-card">
+          <div class="m-label">EAR (eye ratio)</div>
+          <div class="m-val" id="m-ear">—</div>
+        </div>
+        <div class="metric-card">
+          <div class="m-label">MAR (mouth ratio)</div>
+          <div class="m-val" id="m-mar">—</div>
+        </div>
+        <div class="metric-card">
+          <div class="m-label">Blink count</div>
+          <div class="m-val ok" id="m-blinks">0</div>
+        </div>
+        <div class="metric-card">
+          <div class="m-label">Yawn count</div>
+          <div class="m-val ok" id="m-yawns">0</div>
+        </div>
+        <div class="metric-card">
+          <div class="m-label">Head tilt (°)</div>
+          <div class="m-val" id="m-tilt">—</div>
+        </div>
+        <div class="metric-card">
+          <div class="m-label">Nod events</div>
+          <div class="m-val ok" id="m-nods">0</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="progress-block">
+      <div class="section-label">detection indicators</div>
+
+      <div class="prog-item">
+        <div class="prog-header">
+          <span class="prog-name">eye openness</span>
+          <span class="prog-pct" id="eye-pct">—</span>
+        </div>
+        <div class="prog-track"><div class="prog-fill" id="eye-bar" style="width:0%;background:var(--green)"></div></div>
+      </div>
+
+      <div class="prog-item">
+        <div class="prog-header">
+          <span class="prog-name">mouth opening</span>
+          <span class="prog-pct" id="mouth-pct">—</span>
+        </div>
+        <div class="prog-track"><div class="prog-fill" id="mouth-bar" style="width:0%;background:var(--teal)"></div></div>
+      </div>
+
+      <div class="prog-item">
+        <div class="prog-header">
+          <span class="prog-name">drowsy duration</span>
+          <span class="prog-pct" id="drowsy-pct">0.0s / 2.0s</span>
+        </div>
+        <div class="prog-track"><div class="prog-fill" id="drowsy-bar" style="width:0%;background:var(--amber)"></div></div>
+      </div>
+    </div>
+
+    <div class="score-block">
+      <div class="section-label">alertness score</div>
+      <div class="score-ring-wrap">
+        <div class="score-ring">
+          <svg viewBox="0 0 80 80">
+            <circle class="ring-bg" cx="40" cy="40" r="33"/>
+            <circle class="ring-fill" id="ring-fill" cx="40" cy="40" r="33"
+              stroke="var(--green)"
+              stroke-dasharray="207.3"
+              stroke-dashoffset="0"/>
+          </svg>
+          <div class="score-num" id="score-num">100</div>
+        </div>
+        <div class="score-info">
+          <div class="score-big-label" id="score-label">Fully Alert</div>
+          <div class="score-desc" id="score-desc">No drowsiness indicators detected. Continue monitoring.</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="log-block">
+      <div class="section-label" style="margin-bottom:8px;">event log</div>
+      <div id="event-log">
+        <div class="log-entry">
+          <span class="log-time">00:00:00</span>
+          <span class="log-msg green">System initialized — waiting for camera</span>
+        </div>
+      </div>
+    </div>
+
+  </div>
+</div>
+
+<!-- MediaPipe from jsDelivr CDN -->
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js" crossorigin="anonymous"></script>
+
+<script>
+/* ── THRESHOLDS (tweak these) ── */
+const EAR_THRESHOLD      = 0.25;
+const EAR_CONSEC_SECONDS = 2.0;
+const MAR_THRESHOLD      = 0.60;
+const NOD_THRESHOLD      = 0.04;
+const NOD_WINDOW_MS      = 1000;
+
+/* ── STATE ── */
+let blinkCount = 0, yawnCount = 0, nodCount = 0;
+let drowsyStart = null;
+let isBlinking = false, isYawning = false, isNodding = false;
+let isDrowsy = false;
+let alertDismissed = false;
+let prevNoseTipY = null, nodCooldown = false;
+let sessionStart = Date.now();
+let lastFrameTime = Date.now(), fps = 0, frameCount = 0;
+let faceDetected = false;
+let alertScore = 100;
+let alertSoundCooldown = false;
+
+/* ── EAR/MAR helpers ── */
+function dist(a, b) {
+  const dx = a.x - b.x, dy = a.y - b.y;
+  return Math.sqrt(dx*dx + dy*dy);
+}
+
+function eyeAspectRatio(lm, indices) {
+  // indices: [p1,p2,p3,p4,p5,p6] — standard 6-point EAR
+  const [i0,i1,i2,i3,i4,i5] = indices;
+  const v1 = dist(lm[i1], lm[i5]);
+  const v2 = dist(lm[i2], lm[i4]);
+  const h  = dist(lm[i0], lm[i3]);
+  return (v1 + v2) / (2.0 * h);
+}
+
+function mouthAspectRatio(lm) {
+  const v1 = dist(lm[13], lm[14]);
+  const v2 = dist(lm[78], lm[308]);
+  const h  = dist(lm[61], lm[291]);
+  return (v1 + v2) / (2.0 * h + 1e-6);
+}
+
+/* MediaPipe landmark indices for eyes */
+const LEFT_EYE  = [362, 385, 387, 263, 373, 380];
+const RIGHT_EYE = [33,  160, 158, 133, 153, 144];
+
+/* ── AUDIO ── */
+const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+
+function beep(freq, dur, vol) {
+  if (alertSoundCooldown) return;
+  alertSoundCooldown = true;
+  setTimeout(() => alertSoundCooldown = false, 3000);
+  try {
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.connect(gain); gain.connect(audioCtx.destination);
+    osc.type = 'square';
+    osc.frequency.setValueAtTime(freq, audioCtx.currentTime);
+    gain.gain.setValueAtTime(vol || 0.3, audioCtx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+    osc.start(); osc.stop(audioCtx.currentTime + dur);
+  } catch(e) {}
+}
+
+/* ── SESSION TIMER ── */
+setInterval(() => {
+  const s = Math.floor((Date.now() - sessionStart) / 1000);
+  const h = String(Math.floor(s/3600)).padStart(2,'0');
+  const m = String(Math.floor((s%3600)/60)).padStart(2,'0');
+  const sec = String(s%60).padStart(2,'0');
+  document.getElementById('session-timer').textContent = `${h}:${m}:${sec}`;
+}, 1000);
+
+/* ── UTILS ── */
+function nowStr() {
+  const s = Math.floor((Date.now() - sessionStart)/1000);
+  const h = String(Math.floor(s/3600)).padStart(2,'0');
+  const m = String(Math.floor((s%3600)/60)).padStart(2,'0');
+  const sec = String(s%60).padStart(2,'0');
+  return `${h}:${m}:${sec}`;
+}
+
+function logEvent(msg, cls) {
+  const log = document.getElementById('event-log');
+  const entry = document.createElement('div');
+  entry.className = 'log-entry';
+  entry.innerHTML = `<span class="log-time">${nowStr()}</span><span class="log-msg ${cls||''}">${msg}</span>`;
+  log.prepend(entry);
+  while (log.children.length > 30) log.removeChild(log.lastChild);
+}
+
+/* ── STATUS UPDATE ── */
+function setStatus(state) {
+  const card = document.getElementById('status-card');
+  const title = document.getElementById('status-title');
+  const sub = document.getElementById('status-sub');
+  const icon = document.getElementById('status-icon');
+
+  const configs = {
+    ALERT:   { title:'ALERT',   sub:'All clear — driver is attentive',   color:'var(--green)', bg:'var(--green-bg)', border:'var(--green-border)', ico:'👁', iconBg:'rgba(0,229,160,0.12)' },
+    DROWSY:  { title:'DROWSY',  sub:'Eyes closed — wake up alert!',       color:'var(--red)',   bg:'var(--red-bg)',   border:'var(--red-border)',   ico:'😴', iconBg:'rgba(255,59,92,0.12)' },
+    YAWNING: { title:'YAWNING', sub:'Fatigue detected — consider a break',color:'var(--amber)', bg:'var(--amber-bg)',border:'var(--amber-border)', ico:'🥱', iconBg:'rgba(255,176,32,0.12)' },
+    NODDING: { title:'NODDING', sub:'Head drop detected — stay alert!',   color:'var(--amber)', bg:'var(--amber-bg)',border:'var(--amber-border)', ico:'⚠',  iconBg:'rgba(255,176,32,0.12)' },
+    OFFLINE: { title:'OFFLINE', sub:'No face detected in frame',          color:'var(--muted)', bg:'var(--bg2)',     border:'var(--border)',       ico:'📷', iconBg:'rgba(74,96,128,0.12)' },
+  };
+
+  const cfg = configs[state] || configs.ALERT;
+  title.textContent = cfg.title;
+  title.style.color = cfg.color;
+  sub.textContent = cfg.sub;
+  card.style.borderColor = cfg.border;
+  card.style.background = cfg.bg;
+  icon.textContent = cfg.ico;
+  icon.style.background = cfg.iconBg;
+}
+
+function showAlert(msg) {
+  if (alertDismissed) return;
+  const banner = document.getElementById('alert-banner');
+  document.getElementById('alert-text').textContent = msg;
+  banner.style.display = 'flex';
+  banner.style.marginTop = '12px';
+  beep(880, 0.6, 0.35);
+}
+
+function hideAlert() {
+  document.getElementById('alert-banner').style.display = 'none';
+}
+
+document.getElementById('dismiss-btn').onclick = () => {
+  hideAlert();
+  alertDismissed = true;
+  setTimeout(() => alertDismissed = false, 8000);
+};
+
+/* ── ALERTNESS SCORE ── */
+function updateScore(ear, drowsySecs) {
+  let score = 100;
+  if (!faceDetected) { score = 0; }
+  else {
+    if (isDrowsy)    score -= 55;
+    if (isYawning)   score -= 20;
+    if (isNodding)   score -= 15;
+    if (blinkCount > 30) score -= 10;
+    score = Math.max(0, Math.min(100, score));
+  }
+  alertScore = score;
+
+  const ring = document.getElementById('ring-fill');
+  const num = document.getElementById('score-num');
+  const lbl = document.getElementById('score-label');
+  const desc = document.getElementById('score-desc');
+  const circum = 207.3;
+  const offset = circum * (1 - score/100);
+  ring.style.strokeDashoffset = offset;
+
+  let color, label, description;
+  if (score >= 75) {
+    color = 'var(--green)'; label = 'Fully Alert';
+    description = 'No drowsiness indicators detected.';
+  } else if (score >= 50) {
+    color = 'var(--teal)'; label = 'Slightly Tired';
+    description = 'Minor fatigue signs. Stay focused.';
+  } else if (score >= 25) {
+    color = 'var(--amber)'; label = 'Fatigued';
+    description = 'Significant fatigue. Consider a break.';
+  } else {
+    color = 'var(--red)'; label = 'Critically Drowsy';
+    description = 'Pull over immediately. Unsafe to drive.';
+  }
+
+  ring.style.stroke = color;
+  num.textContent = Math.round(score);
+  lbl.textContent = label;
+  desc.textContent = description;
+}
+
+/* ── CANVAS DRAWING ── */
+function drawMesh(canvas, landmarks, ear, mar) {
+  const ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  if (!landmarks || landmarks.length === 0) return;
+
+  const w = canvas.width, h = canvas.height;
+
+  // Draw selected face mesh connections in teal
+  ctx.strokeStyle = 'rgba(45, 212, 191, 0.25)';
+  ctx.lineWidth = 0.8;
+  if (window.FACEMESH_TESSELATION) {
+    for (const [a, b] of window.FACEMESH_TESSELATION) {
+      const lA = landmarks[a], lB = landmarks[b];
+      ctx.beginPath();
+      ctx.moveTo(lA.x * w, lA.y * h);
+      ctx.lineTo(lB.x * w, lB.y * h);
+      ctx.stroke();
+    }
+  }
+
+  // Eye contours in purple
+  ctx.strokeStyle = isDrowsy ? 'rgba(255,59,92,0.9)' : 'rgba(167,139,250,0.9)';
+  ctx.lineWidth = 1.5;
+  for (const indices of [LEFT_EYE, RIGHT_EYE]) {
+    ctx.beginPath();
+    for (let i = 0; i < indices.length; i++) {
+      const lm = landmarks[indices[i]];
+      i === 0 ? ctx.moveTo(lm.x*w, lm.y*h) : ctx.lineTo(lm.x*w, lm.y*h);
+    }
+    ctx.closePath(); ctx.stroke();
+  }
+
+  // Mouth contour in teal
+  const mouthIdx = [61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146];
+  ctx.strokeStyle = isYawning ? 'rgba(255,176,32,0.9)' : 'rgba(45,212,191,0.8)';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  for (let i = 0; i < mouthIdx.length; i++) {
+    const lm = landmarks[mouthIdx[i]];
+    i === 0 ? ctx.moveTo(lm.x*w, lm.y*h) : ctx.lineTo(lm.x*w, lm.y*h);
+  }
+  ctx.closePath(); ctx.stroke();
+
+  // Nose tip dot
+  const nose = landmarks[4];
+  ctx.fillStyle = isNodding ? 'rgba(255,176,32,0.9)' : 'rgba(61,158,255,0.9)';
+  ctx.beginPath();
+  ctx.arc(nose.x*w, nose.y*h, 3, 0, Math.PI*2);
+  ctx.fill();
+
+  // EAR / MAR readout on canvas
+  ctx.fillStyle = 'rgba(0,0,0,0.6)';
+  ctx.fillRect(8, 8, 140, 38);
+  ctx.fillStyle = isDrowsy ? '#ff3b5c' : '#2dd4bf';
+  ctx.font = '11px "Share Tech Mono", monospace';
+  ctx.fillText(`EAR: ${ear.toFixed(3)}`, 14, 22);
+  ctx.fillStyle = isYawning ? '#ffb020' : '#2dd4bf';
+  ctx.fillText(`MAR: ${mar.toFixed(3)}`, 14, 38);
+}
+
+/* ── MAIN DETECTION LOGIC ── */
+let lastFpsUpdate = Date.now();
+
+function onResults(results) {
+  const canvas = document.getElementById('overlay-canvas');
+  const video = document.getElementById('webcam');
+  canvas.width = video.videoWidth || 640;
+  canvas.height = video.videoHeight || 480;
+
+  // FPS calculation
+  frameCount++;
+  const now = Date.now();
+  if (now - lastFpsUpdate > 500) {
+    fps = Math.round(frameCount * 1000 / (now - lastFpsUpdate));
+    frameCount = 0; lastFpsUpdate = now;
+    document.getElementById('fps-display').textContent = `${fps} FPS`;
+  }
+
+  const lm = results.multiFaceLandmarks && results.multiFaceLandmarks[0];
+  faceDetected = !!lm;
+  document.getElementById('face-status').textContent = faceDetected ? 'FACE DETECTED' : 'NO FACE';
+
+  if (!lm) {
+    drawMesh(canvas, null, 0, 0);
+    setStatus('OFFLINE');
+    updateScore(0, 0);
+    return;
+  }
+
+  /* EAR */
+  const earL = eyeAspectRatio(lm, LEFT_EYE);
+  const earR = eyeAspectRatio(lm, RIGHT_EYE);
+  const ear  = (earL + earR) / 2;
+
+  /* MAR */
+  const mar = mouthAspectRatio(lm);
+
+  /* Head tilt (roll) */
+  const leftEye = lm[362], rightEye = lm[133];
+  const dy = rightEye.y - leftEye.y, dx = rightEye.x - leftEye.x;
+  const tiltDeg = Math.round(Math.atan2(dy, dx) * 180 / Math.PI);
+
+  /* Nose nod */
+  const noseTipY = lm[4].y;
+  if (prevNoseTipY !== null) {
+    const nodDelta = noseTipY - prevNoseTipY;
+    if (nodDelta > NOD_THRESHOLD && !nodCooldown) {
+      nodCount++;
+      isNodding = true;
+      nodCooldown = true;
+      document.getElementById('m-nods').textContent = nodCount;
+      document.getElementById('m-nods').className = 'm-val warn';
+      logEvent('Head nod detected', 'amber');
+      setTimeout(() => { isNodding = false; nodCooldown = false; }, 2000);
+    }
+  }
+  prevNoseTipY = noseTipY;
+
+  /* Blink detection */
+  if (ear < EAR_THRESHOLD) {
+    if (!isBlinking) { isBlinking = true; }
+    if (!drowsyStart) drowsyStart = Date.now();
+  } else {
+    if (isBlinking) {
+      blinkCount++;
+      isBlinking = false;
+      document.getElementById('m-blinks').textContent = blinkCount;
+    }
+    drowsyStart = null;
+    if (isDrowsy) {
+      isDrowsy = false;
+      hideAlert();
+      logEvent('Drowsiness cleared — eyes open', 'green');
+    }
+  }
+
+  /* Drowsy timer */
+  let drowsySecs = 0;
+  if (drowsyStart) {
+    drowsySecs = (Date.now() - drowsyStart) / 1000;
+    if (drowsySecs >= EAR_CONSEC_SECONDS && !isDrowsy) {
+      isDrowsy = true;
+      logEvent('DROWSY: eyes closed > 2s', 'red');
+      showAlert('DROWSINESS DETECTED — Eyes closed too long. Pull over!');
+    }
+  }
+
+  /* Yawn detection */
+  if (mar > MAR_THRESHOLD) {
+    if (!isYawning) {
+      isYawning = true;
+      yawnCount++;
+      document.getElementById('m-yawns').textContent = yawnCount;
+      document.getElementById('m-yawns').className = 'm-val warn';
+      logEvent('Yawn detected — fatigue sign', 'amber');
+      if (!isDrowsy) showAlert('YAWN DETECTED — Driver fatigue detected');
+    }
+  } else {
+    isYawning = false;
+  }
+
+  /* Update status badge */
+  if (isDrowsy) setStatus('DROWSY');
+  else if (isYawning) setStatus('YAWNING');
+  else if (isNodding) setStatus('NODDING');
+  else setStatus('ALERT');
+
+  /* Update metrics UI */
+  const earEl = document.getElementById('m-ear');
+  earEl.textContent = ear.toFixed(3);
+  earEl.className = ear < EAR_THRESHOLD ? 'm-val danger' : (ear < 0.3 ? 'm-val warn' : 'm-val ok');
+
+  const marEl = document.getElementById('m-mar');
+  marEl.textContent = mar.toFixed(3);
+  marEl.className = mar > MAR_THRESHOLD ? 'm-val warn' : 'm-val';
+
+  document.getElementById('m-tilt').textContent = `${tiltDeg}°`;
+
+  /* Progress bars */
+  const eyePct = Math.min(100, Math.round((ear / 0.4) * 100));
+  const mouthPct = Math.min(100, Math.round((mar / 1.0) * 100));
+  const drowsyPct = Math.min(100, Math.round((drowsySecs / EAR_CONSEC_SECONDS) * 100));
+
+  document.getElementById('eye-pct').textContent = `${eyePct}%`;
+  document.getElementById('eye-bar').style.width = `${eyePct}%`;
+  document.getElementById('eye-bar').style.background = ear < EAR_THRESHOLD ? 'var(--red)' : 'var(--green)';
+
+  document.getElementById('mouth-pct').textContent = `${mouthPct}%`;
+  document.getElementById('mouth-bar').style.width = `${mouthPct}%`;
+  document.getElementById('mouth-bar').style.background = isYawning ? 'var(--amber)' : 'var(--teal)';
+
+  document.getElementById('drowsy-pct').textContent = `${drowsySecs.toFixed(1)}s / 2.0s`;
+  document.getElementById('drowsy-bar').style.width = `${drowsyPct}%`;
+  document.getElementById('drowsy-bar').style.background = drowsyPct > 75 ? 'var(--red)' : 'var(--amber)';
+
+  updateScore(ear, drowsySecs);
+  drawMesh(canvas, lm, ear, mar);
+}
+
+/* ── INIT ── */
+document.getElementById('start-btn').onclick = async () => {
+  const btn = document.getElementById('start-btn');
+  const loadMsg = document.getElementById('loading-msg');
+  btn.disabled = true;
+  btn.textContent = 'INITIALIZING...';
+  loadMsg.style.display = 'block';
+
+  try {
+    // Init MediaPipe Face Mesh
+    const faceMesh = new FaceMesh({ locateFile: (file) =>
+      `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}`
+    });
+    faceMesh.setOptions({
+      maxNumFaces: 1,
+      refineLandmarks: true,
+      minDetectionConfidence: 0.5,
+      minTrackingConfidence: 0.5,
+    });
+    faceMesh.onResults(onResults);
+
+    // Start webcam
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720, facingMode: 'user' } });
+    const video = document.getElementById('webcam');
+    video.srcObject = stream;
+    await new Promise(r => video.onloadedmetadata = r);
+
+    // Use MediaPipe Camera utility
+    const camera = new Camera(video, {
+      onFrame: async () => { await faceMesh.send({ image: video }); },
+      width: 1280, height: 720
+    });
+    camera.start();
+
+    document.getElementById('start-overlay').style.display = 'none';
+    logEvent('Camera started — MediaPipe active', 'green');
+    logEvent('Monitoring EAR / MAR / head nod', '');
+    sessionStart = Date.now();
+
+    // Unlock audio context
+    audioCtx.resume();
+
+  } catch(err) {
+    btn.disabled = false;
+    btn.textContent = 'START MONITORING';
+    loadMsg.style.display = 'none';
+    loadMsg.style.color = 'var(--red)';
+    loadMsg.textContent = 'ERROR: ' + err.message;
+    loadMsg.style.display = 'block';
+    loadMsg.style.animation = 'none';
+    console.error(err);
+  }
+};
+</script>
+</body>
+</html>
